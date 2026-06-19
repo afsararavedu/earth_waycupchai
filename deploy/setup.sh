@@ -3,13 +3,13 @@
 # Run as root on Hostinger VPS:  bash deploy/setup.sh
 set -e
 
-REPO_DIR="/root/earth_portal_waycupchai"
+REPO_DIR="/root/earth_waycupchai"
 VENV_DIR="$REPO_DIR/venv"
 SERVICE_FILE="/etc/systemd/system/waycup-earth.service"
 
 echo "==> Installing system deps..."
 apt-get update -qq
-apt-get install -y --no-install-recommends python3 python3-pip python3-venv nginx certbot python3-certbot-nginx lxml-dev
+apt-get install -y --no-install-recommends python3 python3-pip python3-venv nginx certbot python3-certbot-nginx build-essential
 
 echo "==> Creating Python virtual environment..."
 python3 -m venv "$VENV_DIR"

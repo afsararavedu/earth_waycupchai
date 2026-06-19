@@ -3,7 +3,7 @@
 # Run from repo root: bash deploy/update.sh
 set -e
 
-REPO_DIR="/root/earth_portal_waycupchai"
+REPO_DIR="/root/earth_waycupchai"
 VENV_DIR="$REPO_DIR/venv"
 
 echo "==> Pulling latest code..."
