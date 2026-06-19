@@ -30,7 +30,9 @@ SOURCES = [
     {
         "name": "FAO",
         "full_name": "Food and Agriculture Organization of the UN",
-        "url": "https://www.fao.org/feeds/fao-newsroom-rss",
+        # Primary: Atom feed; fallback: newsroom RSS
+        "url": "https://www.fao.org/news/news-home/news-by-date/detail/en/c/1680820/feed/",
+        "fallback_url": "https://www.fao.org/feeds/fao-newsroom-rss.xml",
         "domain": "fao.org",
         "category": "food_security",
         "color": "#0066CC",
@@ -113,25 +115,34 @@ def _parse_date(entry) -> Optional[datetime]:
                 return parsedate_to_datetime(val).astimezone(timezone.utc).replace(tzinfo=None)
             except Exception:
                 pass
+    # Try published_parsed (feedparser struct_time)
+    parsed = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
+    if parsed:
+        try:
+            import calendar
+            return datetime.utcfromtimestamp(calendar.timegm(parsed))
+        except Exception:
+            pass
     return None
 
 
 def _fetch_feed(url: str, fallback: Optional[str] = None) -> feedparser.FeedParserDict:
-    try:
-        with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=15) as c:
-            resp = c.get(url)
-            resp.raise_for_status()
-            return feedparser.parse(resp.text)
-    except Exception as e:
-        log.warning("Feed %s failed: %s", url, e)
-        if fallback:
-            try:
-                with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=15) as c:
-                    resp = c.get(fallback)
-                    resp.raise_for_status()
-                    return feedparser.parse(resp.text)
-            except Exception as e2:
-                log.warning("Fallback %s also failed: %s", fallback, e2)
+    for attempt_url in filter(None, [url, fallback]):
+        try:
+            with httpx.Client(
+                headers=HEADERS,
+                follow_redirects=True,
+                timeout=20,
+                verify=False,  # some RSS endpoints have cert issues on shared hosting
+            ) as c:
+                resp = c.get(attempt_url)
+                resp.raise_for_status()
+                parsed = feedparser.parse(resp.text)
+                if parsed.get("entries"):
+                    return parsed
+                log.warning("Feed %s returned no entries", attempt_url)
+        except Exception as e:
+            log.warning("Feed %s failed: %s", attempt_url, e)
     return feedparser.FeedParserDict(entries=[])
 
 
@@ -171,23 +182,24 @@ def fetch_source(source: dict, db: Session) -> int:
                     image_url = enc.get("url")
                     break
 
-        author = getattr(entry, "author", source["full_name"])
+        author = getattr(entry, "author", None) or source["full_name"]
 
         article = Article(
-            title        = title,
-            url          = url,
-            source_name  = source["name"],
-            source_domain= source["domain"],
-            category     = category,
-            summary      = summary,
-            published_at = _parse_date(entry),
-            image_url    = image_url,
-            author       = author,
+            title         = title,
+            url           = url,
+            source_name   = source["name"],
+            source_domain = source["domain"],
+            category      = category,
+            summary       = summary,
+            published_at  = _parse_date(entry),
+            image_url     = image_url,
+            author        = author,
         )
         db.add(article)
         added += 1
 
-    db.commit()
+    if added:
+        db.commit()
     log.info("Saved %d new articles from %s", added, source["name"])
     return added
 
@@ -205,5 +217,13 @@ def fetch_all_feeds(db: Session) -> dict:
 
 
 def get_source_meta() -> list:
-    return [{"name": s["name"], "full_name": s["full_name"], "domain": s["domain"],
-             "color": s["color"], "icon": s["icon"]} for s in SOURCES]
+    return [
+        {
+            "name": s["name"],
+            "full_name": s["full_name"],
+            "domain": s["domain"],
+            "color": s["color"],
+            "icon": s["icon"],
+        }
+        for s in SOURCES
+    ]

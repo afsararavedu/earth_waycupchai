@@ -1,0 +1,19 @@
+[Unit]
+Description=WayCup Earth API (FastAPI/uvicorn)
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/earth_portal_waycupchai/backend
+EnvironmentFile=/root/earth_portal_waycupchai/backend/.env
+ExecStart=/root/earth_portal_waycupchai/venv/bin/uvicorn api.server:app --host 0.0.0.0 --port 8001 --workers 1
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=waycup-earth
+
+[Install]
+WantedBy=multi-user.target

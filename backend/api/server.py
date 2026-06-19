@@ -3,7 +3,7 @@ WayCup Earth — FastAPI Backend
 Aggregates environmental research from FAO, CGIAR, IWMI, NASA EarthData, ISRIC.
 """
 
-import os, logging
+import os, logging, threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
@@ -13,7 +13,8 @@ load_dotenv()
 
 from fastapi import FastAPI, Depends, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import nullslast
 from sqlalchemy.orm import Session
 
 from db.database import init_db, get_session, Article
@@ -26,7 +27,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 log = logging.getLogger("server")
 
 REFRESH_HOURS = int(os.getenv("FEED_REFRESH_HOURS", "6"))
-CORS_ORIGINS   = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+CORS_ORIGINS  = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
 
 
 def _do_refresh():
@@ -35,6 +36,8 @@ def _do_refresh():
     try:
         totals = fetch_all_feeds(db)
         log.info("Feed refresh complete: %s", totals)
+    except Exception as e:
+        log.error("Feed refresh error: %s", e)
     finally:
         db.close()
 
@@ -42,7 +45,9 @@ def _do_refresh():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    _do_refresh()
+    # Run initial feed refresh in a background thread so the server
+    # starts accepting requests immediately even if feeds are slow.
+    threading.Thread(target=_do_refresh, daemon=True).start()
     start_scheduler(_do_refresh, hours=REFRESH_HOURS)
     yield
     stop_scheduler()
@@ -55,25 +60,26 @@ app.add_middleware(
     allow_origins=CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
+    allow_credentials=True,
 )
 
-# ── Schemas ──────────────────────────────────────────────────────────────────
+
+# ── Schemas ───────────────────────────────────────────────────────────────────
 
 class ArticleOut(BaseModel):
-    id: int
-    title: str
-    url: str
-    source_name: str
-    source_domain: Optional[str]
-    category: Optional[str]
-    summary: Optional[str]
-    ai_insight: Optional[str]
-    published_at: Optional[datetime]
-    image_url: Optional[str]
-    author: Optional[str]
+    model_config = ConfigDict(from_attributes=True)
 
-    class Config:
-        from_attributes = True
+    id:           int
+    title:        str
+    url:          str
+    source_name:  Optional[str] = None
+    source_domain: Optional[str] = None
+    category:     Optional[str] = None
+    summary:      Optional[str] = None
+    ai_insight:   Optional[str] = None
+    published_at: Optional[datetime] = None
+    image_url:    Optional[str] = None
+    author:       Optional[str] = None
 
 
 class ChatRequest(BaseModel):
@@ -81,7 +87,7 @@ class ChatRequest(BaseModel):
     history: list = []
 
 
-# ── Routes ───────────────────────────────────────────────────────────────────
+# ── Routes ────────────────────────────────────────────────────────────────────
 
 @app.get("/api/health")
 def health():
@@ -97,7 +103,7 @@ def list_articles(
     offset:   int = 0,
     db: Session = Depends(get_session),
 ):
-    qs = db.query(Article).order_by(Article.published_at.desc())
+    qs = db.query(Article).order_by(nullslast(Article.published_at.desc()))
     if category and category != "all":
         qs = qs.filter(Article.category == category)
     if source and source != "all":
@@ -112,7 +118,12 @@ def list_articles(
 
 @app.get("/api/articles/featured", response_model=Optional[ArticleOut])
 def featured_article(db: Session = Depends(get_session)):
-    article = db.query(Article).order_by(Article.published_at.desc()).first()
+    article = (
+        db.query(Article)
+        .filter(Article.published_at.isnot(None))
+        .order_by(Article.published_at.desc())
+        .first()
+    )
     return article
 
 
@@ -138,24 +149,34 @@ def get_article(article_id: int, db: Session = Depends(get_session)):
     a = db.query(Article).filter(Article.id == article_id).first()
     if not a:
         raise HTTPException(404, "Article not found")
-    # Generate AI insight on first access
     if not a.ai_insight and a.summary:
-        a.ai_insight = generate_insight(a.title, a.summary or "", a.source_name)
-        db.commit()
+        try:
+            a.ai_insight = generate_insight(a.title, a.summary or "", a.source_name or "")
+            db.commit()
+        except Exception as e:
+            log.warning("Could not generate AI insight for %d: %s", article_id, e)
     return a
 
 
 @app.post("/api/chat")
 def chat(req: ChatRequest, db: Session = Depends(get_session)):
-    context = retrieve_context(req.message, db)
-    reply   = chat_with_ai(req.message, req.history, context)
-    return {"reply": reply}
+    try:
+        context = retrieve_context(req.message, db)
+        reply   = chat_with_ai(req.message, req.history, context)
+        return {"reply": reply}
+    except Exception as e:
+        log.error("Chat endpoint error: %s", e)
+        raise HTTPException(500, "Chat service unavailable. Please try again.")
 
 
 @app.post("/api/refresh")
 def manual_refresh(db: Session = Depends(get_session)):
-    totals = fetch_all_feeds(db)
-    return {"refreshed": totals}
+    try:
+        totals = fetch_all_feeds(db)
+        return {"refreshed": totals}
+    except Exception as e:
+        log.error("Manual refresh error: %s", e)
+        raise HTTPException(500, f"Refresh failed: {e}")
 
 
 @app.get("/api/sources")
